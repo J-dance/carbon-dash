@@ -2,7 +2,7 @@
 
 An analytics dashboard for the [UK Carbon Intensity API](https://carbon-intensity.github.io/api-definitions/), built with SvelteKit and Postgres.
 
-**Live demo:** https://carbon-dash-jpo6.onrender.com. It runs on a free tier and is kept awake from 06:00 to 23:00 UK time. Outside those hours the first load can take about a minute while the server wakes.
+**Live demo:** https://carbon-dash.jjdance-dev.workers.dev
 
 ## Features
 
@@ -13,13 +13,13 @@ An analytics dashboard for the [UK Carbon Intensity API](https://carbon-intensit
 
 ## Tech stack
 
-SvelteKit 3 (Svelte 5, TypeScript), Postgres 17 with Drizzle ORM, plain SVG charts with `d3-scale` and `d3-shape`, and Vitest. Deployed as a Node server (`adapter-node`) on Render, with Neon for Postgres.
+SvelteKit 3 (Svelte 5, TypeScript), Postgres 17 with Drizzle ORM, plain SVG charts with `d3-scale` and `d3-shape`, and Vitest. Deployed as a Cloudflare Worker (`adapter-cloudflare`), with Neon for Postgres behind Cloudflare Hyperdrive.
 
 ## How it works
 
 - **Data:** the API publishes intensity, forecasts and fuel mix in 30-minute periods. The app stores them in Postgres (`regions`, `readings` and `national_intensity`), and pages read from the app's own `/api` endpoints, never from the external API directly.
 - **Backfill:** a one-off script (`pnpm db:backfill`) loads the last 90 days, so history-based views work straight away.
-- **Lazy refresh, no cron:** when a visit finds the newest stored period more than 60 minutes old, the server fetches what is missing (up to 90 days). Visitors who arrive during a refresh share it, and nobody waits more than 5 seconds. Nothing is fetched while nobody visits. The shared refresh lives in server memory, which is why the app runs as one long-lived Node server rather than serverless.
+- **Lazy refresh, no cron:** when a visit finds the newest stored period more than 60 minutes old, the Worker fetches what is missing, at most a day at a time (a longer gap, up to 90 days, fills over the next visits). A one-row table in Postgres lets only one visitor a minute refresh, whichever Worker instance they reach. Everyone else gets the stored data straight away. Nothing is fetched while nobody visits.
 - **Tiers:** one SQL query averages each region's forecast over the period and splits the regions into thirds with `NTILE(3)`.
 
 The full design, the API quirks it handles and the reasons behind each decision are in [docs/notes.md](docs/notes.md).
@@ -37,12 +37,13 @@ pnpm db:backfill       # load the last 90 days of data (about 30 seconds)
 pnpm dev
 ```
 
-- `pnpm test` runs the Vitest suite. The tier tests use the local database, so Docker must be running and the database migrated.
+- `pnpm dev` runs the app with Cloudflare's bindings emulated, connecting to the Docker database. `pnpm build` then `pnpm preview` runs the built Worker in Cloudflare's local runtime.
+- `pnpm test` runs the Vitest suite. The query, tier and refresh-claim tests use the local database, so Docker must be running and the database migrated.
 - `pnpm check` type-checks, and `pnpm db:down` stops the database and keeps its data.
 
 ## Deploy
 
-The live demo runs on a Render free web service with a Neon free Postgres database.
+The live demo runs on Cloudflare's free Workers plan, with a Neon free Postgres database.
 
 **1. Database (Neon).** Create a project and copy its **direct** connection string (connection pooling off), keeping `?sslmode=require`. Then create the tables and load the data from your own machine:
 
@@ -52,17 +53,18 @@ pnpm db:migrate
 pnpm db:backfill
 ```
 
-`read -s` keeps the connection string, which contains the password, off the screen and out of the shell history. Close that terminal afterwards, so later commands use the local database in `.env` again.
+`read -s` keeps the connection string, which contains the password, off the screen and out of the shell history. `pnpm db:migrate` reads `.env` by itself, so run it in the same terminal straight after (or on one line with `&&`), and close that terminal afterwards so later commands use the local database again. Run `pnpm db:migrate` the same way after adding a migration.
 
-**2. Server (Render).** Create a web service from the repository with:
+**2. Hyperdrive.** In the Cloudflare dashboard, create a Hyperdrive configuration for a public database with the same direct connection string, and turn query caching off (lazy refresh reads its own writes). Put the configuration's ID in `cloudflare.config.ts`. It is not a secret: the password stays in Cloudflare.
 
-- Build command: `corepack pnpm install --frozen-lockfile && corepack pnpm build`
-- Start command: `node build`
-- Environment variables: `DATABASE_URL` (the Neon connection string), `ORIGIN` (the service's public URL, such as `https://carbon-dash-jpo6.onrender.com`), `NODE_VERSION=26` and `COREPACK_ENABLE_DOWNLOAD_PROMPT=0`
+**3. Worker.** Log in once, then build and deploy:
 
-**3. Keep-alive (optional).** Render's free tier sleeps after 15 minutes without traffic. To avoid the cold start during the day, have an external monitor such as cron-job.org request `/health` every 10 minutes (schedule `*/10 6-22 * * *`, timezone Europe/London). That route does not touch the database or refresh the data. See [docs/notes.md](docs/notes.md) for why.
+```bash
+pnpm exec cf auth login
+pnpm exec cf deploy
+```
 
-Every push to `main` redeploys. To try the production build locally first, run `pnpm build`, then `PORT=4180 ORIGIN=http://localhost:4180 node --env-file=.env build`.
+Deploys are manual: run `pnpm exec cf deploy` again after changes. The free plan allows 10 ms of CPU per request, and server-rendering a page takes more (see [docs/notes.md](docs/notes.md)), so requests may fail with error 1102 under load. The $5 Workers Paid plan removes that limit without code changes.
 
 ## How I used AI tools
 

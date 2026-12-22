@@ -3,6 +3,7 @@ import { nationalIntensity } from '../db/schema'
 import type { DateRange } from './chunks'
 import { ingestRange, type Database, type IngestOptions } from './ingest'
 import { claimRefresh, restartCooldown } from './refreshClaim'
+import { RETENTION_DAYS } from './retention'
 
 // The API only serves a period once it has ended, so the newest period it can have started
 // 30 to 60 minutes ago. Anything older than 60 means a whole period is missing.
@@ -13,9 +14,9 @@ const STALE_AFTER_MS = 60 * 60 * 1000 // 60 minutes
 const REFRESH_WINDOW_MS = 6 * 60 * 60 * 1000 // 6 hours
 // The most one refresh fetches, for the same reason. A longer gap is filled one day per refresh.
 const MAX_REFRESH_SPAN_MS = 24 * 60 * 60 * 1000 // 1 day
-// How far back a refresh reaches to fill a gap. Matches the backfill. Older data needs the
-// backfill script (see docs/notes.md, Backfill).
-const MAX_CATCH_UP_MS = 90 * 24 * 60 * 60 * 1000 // 90 days
+// How far back a refresh reaches to fill a gap: the same as the backfill (see retention.ts).
+// Older data needs the backfill script (see docs/notes.md, Backfill).
+const MAX_CATCH_UP_MS = RETENTION_DAYS * 24 * 60 * 60 * 1000
 // The visitor who wins the claim waits for the whole refresh, so the API gets a short timeout
 // and one attempt. A visitor arriving after the cooldown is the retry.
 const REFRESH_INGEST_OPTIONS: IngestOptions = { timeoutMs: 5_000, maxAttempts: 1 }

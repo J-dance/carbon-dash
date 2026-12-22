@@ -20,9 +20,9 @@ import postgres from 'postgres'
 // Relative paths, not `$lib`: that alias only exists inside SvelteKit.
 import { splitDateRange } from '../src/lib/server/ingest/chunks'
 import { ingestRange, MAX_INGEST_RANGE_DAYS } from '../src/lib/server/ingest/ingest'
-
-// To go back further (or less far), change this number. The chunking adjusts by itself.
-const BACKFILL_DAYS = 90
+// How many days to load. Shared with lazy refresh (see retention.ts), so change it there. The
+// chunking adjusts by itself.
+import { RETENTION_DAYS } from '../src/lib/server/ingest/retention'
 // A short rest between API calls. The API is free and keyless, so we do not hammer it.
 const PAUSE_BETWEEN_CHUNKS_MS = 500
 const MS_PER_DAY = 24 * 60 * 60 * 1000
@@ -50,11 +50,11 @@ const db = drizzle(client)
 try {
 	// Dates are timestamps in UTC, so "now" and "90 days ago" mean the same everywhere.
 	const to = new Date()
-	const from = new Date(to.getTime() - BACKFILL_DAYS * MS_PER_DAY)
+	const from = new Date(to.getTime() - RETENTION_DAYS * MS_PER_DAY)
 	// 90 days becomes 7 consecutive ranges, each short enough for the API (see chunks.ts).
 	const chunks = splitDateRange({ from, to }, MAX_INGEST_RANGE_DAYS)
 
-	console.log(`Backfilling ${BACKFILL_DAYS} days (${day(from)} to ${day(to)}) in ${chunks.length} chunks`)
+	console.log(`Backfilling ${RETENTION_DAYS} days (${day(from)} to ${day(to)}) in ${chunks.length} chunks`)
 
 	// Running totals, only for the summary line at the end.
 	let regionalReadings = 0

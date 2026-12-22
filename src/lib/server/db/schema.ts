@@ -1,4 +1,6 @@
+import { sql } from 'drizzle-orm'
 import {
+	check,
 	index,
 	numeric,
 	pgEnum,
@@ -71,4 +73,16 @@ export const readings = pgTable(
 		// Time first, for "latest for all regions" and tier queries, which filter by period.
 		index('readings_period_from_region_id_idx').on(table.periodFrom, table.regionId)
 	]
+)
+
+// When lazy refresh was last claimed, shared by every Worker instance. A visitor who finds the
+// data stale may only refresh if this is over a minute old, so a burst of visitors makes one
+// upstream call (see refreshClaim.ts). There is only ever one row, id 1.
+export const refreshState = pgTable(
+	'refresh_state',
+	{
+		id: smallint('id').primaryKey(),
+		claimedAt: timestamp('claimed_at', { withTimezone: true }).notNull()
+	},
+	(table) => [check('refresh_state_single_row', sql`${table.id} = 1`)]
 )

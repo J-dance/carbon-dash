@@ -29,6 +29,17 @@ const INSERT_BATCH_SIZE = 1_000
  */
 export type Database = PostgresJsDatabase
 
+/**
+ * How patient to be with the API. The defaults suit the backfill, which nobody is waiting on.
+ * Lazy refresh runs while a visitor waits, so it asks for a short timeout and no retries.
+ */
+export interface IngestOptions {
+	/** How long to wait for each API response. Defaults to the API client's own timeout. */
+	timeoutMs?: number
+	/** How many times to try each API call. Defaults to `withRetry`'s own number. */
+	maxAttempts?: number
+}
+
 export interface IngestResult {
 	regionalReadings: number
 	nationalPeriods: number
@@ -74,13 +85,22 @@ async function upsertReadings(db: Database, rows: ReadingRow[]): Promise<void> {
 /**
  * Fetch the regional readings and the national intensity for a range and store them,
  * overwriting any period already stored. Safe to run again over the same range. The range
- * must be no longer than MAX_INGEST_RANGE_DAYS. Used by the backfill script, and meant for
- * lazy refresh too.
+ * must be no longer than MAX_INGEST_RANGE_DAYS. Used by the backfill script and lazy refresh.
  */
-export async function ingestRange(db: Database, range: DateRange): Promise<IngestResult> {
+export async function ingestRange(
+	db: Database,
+	range: DateRange,
+	{ timeoutMs, maxAttempts }: IngestOptions = {}
+): Promise<IngestResult> {
 	// One request after the other, never together: it is a free API, so be gentle with it.
-	const regional = await withRetry(() => getRegionalRange(range.from, range.to))
-	const national = await withRetry(() => getIntensityRange(range.from, range.to))
+	const regional = await withRetry(
+		() => getRegionalRange(range.from, range.to, fetch, timeoutMs),
+		{ maxAttempts }
+	)
+	const national = await withRetry(
+		() => getIntensityRange(range.from, range.to, fetch, timeoutMs),
+		{ maxAttempts }
+	)
 
 	await upsertReadings(db, regional.map(toReadingRow))
 	await upsertNationalIntensity(db, national.map(toNationalIntensityRow))

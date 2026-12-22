@@ -1,32 +1,39 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { Database } from './ingest'
-import { isStale, refreshRange } from './lazyRefresh'
+import { isStale, refreshIfStale, refreshRange } from './lazyRefresh'
 
 // How these tests work
 // ====================
-// `refreshIfStale` talks to three things a test cannot use for real: the Carbon Intensity API,
-// the database and the clock. So each one gets a stand-in:
+// `refreshIfStale` decides what to do; the other modules do it. So each of those gets a
+// stand-in, and these tests check the decisions:
 //
-//   Real thing                          Stand-in                                  Set up in
-//   ----------------------------------  ----------------------------------------  ---------------------
-//   fetching from the API (ingestRange) a fake function that counts its calls     the mock just below
+//   Real thing                          Stand-in                                    Set up in
+//   ----------------------------------  ------------------------------------------  -------------
+//   fetching from the API (ingestRange) a fake function that counts its calls       the mocks below
+//   the claim (claimRefresh,            fake functions: a test says whether this    the mocks below
+//   restartCooldown)                    visitor wins the claim
 //   the database                        a tiny object that returns `stored.newest`  `beforeEach`
-//   the clock                           a frozen clock that a test moves by hand    `beforeEach`
-//   the module's memory (inFlight,      a fresh copy of the file for every test    `loadRefreshIfStale`
-//   lastAttemptAt)
+//   the clock                           a frozen clock                              `beforeEach`
+//
+// The claim itself runs in SQL, so it is tested against the real database in
+// `refreshClaim.test.ts`.
 //
 // Every test then follows the same three steps: set up the pretend world, call
-// `refreshIfStale`, check the result and how often the fake fetch was called.
+// `refreshIfStale`, check the result and which stand-ins were called.
 
-// Stand-in for the API fetch.
+// Stand-ins for the API fetch and the claim.
 // `vi.fn()` makes a fake function that records its calls. `vi.mock` swaps it in for the real
-// `ingestRange`, which `lazyRefresh.ts` imports. `vi.hoisted` only exists so the fake is created
-// early enough for `vi.mock` to use it: Vitest moves `vi.mock` above the imports, so a plain
-// `const` written here would not exist yet. It also keeps it one single function, so the one
-// the tests configure is the one the code calls.
-const { ingestRange } = vi.hoisted(() => ({ ingestRange: vi.fn() }))
+// function, which `lazyRefresh.ts` imports. `vi.hoisted` only exists so the fakes are created
+// early enough for `vi.mock` to use them: Vitest moves `vi.mock` above the imports, so a plain
+// `const` written here would not exist yet.
+const { ingestRange, claimRefresh, restartCooldown } = vi.hoisted(() => ({
+	ingestRange: vi.fn(),
+	claimRefresh: vi.fn(),
+	restartCooldown: vi.fn()
+}))
 // Only `ingestRange` is faked. The rest of the module (such as MAX_INGEST_RANGE_DAYS) stays real.
 vi.mock('./ingest', async (importOriginal) => ({ ...(await importOriginal<object>()), ingestRange }))
+vi.mock('./refreshClaim', () => ({ claimRefresh, restartCooldown }))
 
 // The pretend "now" for every test, and a way to describe a period relative to it.
 const NOW = new Date('2026-01-01T12:00:00Z')
@@ -39,6 +46,9 @@ function minutesAgo(minutes: number): Date {
 // How old a newest period must be to count as stale: over 60 minutes (see `isStale`). Used
 // wherever a test needs stored data that is stale, so the tests do not repeat a bare number.
 const STALE_AGE_MINUTES = 75
+
+const HOUR = 60
+const DAY = 24 * HOUR
 
 // ---------------------------------------------------------------------------------------------
 // isStale: a plain function, so it needs none of the stand-ins.
@@ -74,27 +84,37 @@ describe('isStale', () => {
 // ---------------------------------------------------------------------------------------------
 
 describe('refreshRange', () => {
-	const TWO_DAYS = 48 * 60
-	const NINETY_DAYS = 90 * 24 * 60
-
-	test('covers the last 48 hours when the data is recent', () => {
-		expect(refreshRange(minutesAgo(45), NOW)).toStrictEqual({ from: minutesAgo(TWO_DAYS), to: NOW })
+	test('covers the last 6 hours when the data is recent', () => {
+		expect(refreshRange(minutesAgo(STALE_AGE_MINUTES), NOW)).toStrictEqual({
+			from: minutesAgo(6 * HOUR),
+			to: NOW
+		})
 	})
 
-	test('covers the last 48 hours when nothing is stored (the first backfill is manual)', () => {
-		expect(refreshRange(null, NOW)).toStrictEqual({ from: minutesAgo(TWO_DAYS), to: NOW })
+	test('covers the last 6 hours when nothing is stored (the first backfill is manual)', () => {
+		expect(refreshRange(null, NOW)).toStrictEqual({ from: minutesAgo(6 * HOUR), to: NOW })
 	})
 
-	test('starts at the newest stored period when that is older than 48 hours', () => {
-		const threeDays = 3 * 24 * 60
-		expect(refreshRange(minutesAgo(threeDays), NOW)).toStrictEqual({ from: minutesAgo(threeDays), to: NOW })
+	test('starts at the newest stored period when that is older than 6 hours', () => {
+		expect(refreshRange(minutesAgo(10 * HOUR), NOW)).toStrictEqual({
+			from: minutesAgo(10 * HOUR),
+			to: NOW
+		})
+	})
+
+	test('fetches only the oldest day of a longer gap', () => {
+		// Nobody visited for 3 days. This refresh fills the first day after the newest period;
+		// the visits after it fill the rest.
+		expect(refreshRange(minutesAgo(3 * DAY), NOW)).toStrictEqual({
+			from: minutesAgo(3 * DAY),
+			to: minutesAgo(2 * DAY)
+		})
 	})
 
 	test('never reaches back more than 90 days', () => {
-		const twoHundredDays = 200 * 24 * 60
-		expect(refreshRange(minutesAgo(twoHundredDays), NOW)).toStrictEqual({
-			from: minutesAgo(NINETY_DAYS),
-			to: NOW
+		expect(refreshRange(minutesAgo(200 * DAY), NOW)).toStrictEqual({
+			from: minutesAgo(90 * DAY),
+			to: minutesAgo(89 * DAY)
 		})
 	})
 })
@@ -111,24 +131,26 @@ describe('refreshIfStale', () => {
 	let db: Database
 
 	beforeEach(() => {
-		// Clock: freeze it at NOW. The code reads the clock (`new Date()`, `Date.now()`), so a
-		// real clock would make "75 minutes old" depend on when the test runs. Tests move time
-		// forward by hand with `vi.advanceTimersByTime`, which takes no real time.
+		// Clock: freeze it at NOW. The code reads the clock (`new Date()`), so a real clock
+		// would make "75 minutes old" depend on when the test runs.
 		vi.useFakeTimers()
 		vi.setSystemTime(NOW)
 
-		// Fetch: forget what earlier tests told the fake to do, and how often it was called.
+		// Stand-ins: forget what earlier tests told them to do, and how often they were called.
+		// By default this visitor wins the claim.
 		ingestRange.mockReset()
+		claimRefresh.mockReset().mockResolvedValue(true)
+		restartCooldown.mockReset().mockResolvedValue(undefined)
 
 		// Database: by default the newest stored period is STALE_AGE_MINUTES old, which is stale.
-		// A test that wants fresh or empty data changes `stored.newest`. The object below
-		// is just enough of Drizzle's `db.select(...).from(...)` for `newestStoredPeriod`, and
-		// it reads `stored.newest` when called, so changing it mid-test takes effect.
+		// A test that wants fresh or empty data changes `stored.newest`. The object below is just
+		// enough of Drizzle's `db.select(...).from(...)` for `newestStoredPeriod`, and it reads
+		// `stored.newest` when called, so changing it mid-test takes effect.
 		stored = { newest: minutesAgo(STALE_AGE_MINUTES) }
 		db = { select: () => ({ from: async () => [{ newest: stored.newest }] }) } as unknown as Database
 
-		// Console: the failure tests trigger `console.error` on purpose. Hide it so the test output
-		// is not full of fake errors, and keep a record of the calls so a test can check it.
+		// Console: the failure test triggers `console.error` on purpose. Hide it so the test output
+		// is not full of fake errors, and keep a record of the calls so the test can check it.
 		vi.spyOn(console, 'error').mockImplementation(() => {})
 	})
 
@@ -137,19 +159,6 @@ describe('refreshIfStale', () => {
 		vi.useRealTimers()
 		vi.restoreAllMocks()
 	})
-
-	/**
-	 * Loads a fresh copy of the module, so each test starts with `inFlight` empty and
-	 * `lastAttemptAt` at 0. A module runs once and is then cached, so a normal top-level import
-	 * would share those variables between tests: a failed refresh in one test would leave a
-	 * cooldown running for the next. `vi.resetModules()` empties the cache, and the dynamic
-	 * `import()` then runs the file again from the top. This keeps test-only reset code out
-	 * of the source file.
-	 */
-	async function loadRefreshIfStale() {
-		vi.resetModules()
-		return (await import('./lazyRefresh')).refreshIfStale
-	}
 
 	// ---- Ways the fake fetch can behave. Each is named for what it does to the pretend world. ----
 
@@ -165,197 +174,83 @@ describe('refreshIfStale', () => {
 		ingestRange.mockRejectedValue(new Error('API down'))
 	}
 
-	/**
-	 * A fetch that keeps running until the test calls the returned `finish()`, so several
-	 * visitors can arrive while it is still in progress. When it finishes it succeeds, or fails
-	 * like an API outage if asked to.
-	 */
-	function makeFetchWait(outcome: 'succeed' | 'fail' = 'succeed') {
-		let finish!: () => void
-		const finished = new Promise<void>((resolve) => {
-			finish = resolve
-		})
-		ingestRange.mockImplementation(async () => {
-			await finished
-			if (outcome === 'fail') throw new Error('API down')
-			stored.newest = minutesAgo(5)
-		})
-		return finish
-	}
-
 	// ---- The tests, grouped by the situation they start in ----
 
 	describe('when the stored data is fresh', () => {
-		test('does not fetch, and returns what is stored', async () => {
-			// Set up: the newest period is 10 minutes old.
+		test('does not claim or fetch, and returns what is stored', async () => {
 			stored.newest = minutesAgo(10)
-			const refreshIfStale = await loadRefreshIfStale()
 
-			// Act.
 			const result = await refreshIfStale(db)
 
-			// Check.
+			expect(claimRefresh).not.toHaveBeenCalled()
 			expect(ingestRange).not.toHaveBeenCalled()
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(10), isStale: false })
 		})
 	})
 
-	describe('when the stored data is stale', () => {
-		test('fetches once, and returns the new state', async () => {
-			// Set up: the default 45-minute-old data, and a fetch that works.
+	describe('when the stored data is stale and this visitor wins the claim', () => {
+		test('fetches the refresh range once, and returns the new state', async () => {
 			makeFetchSucceed()
-			const refreshIfStale = await loadRefreshIfStale()
 
-			// Act.
 			const result = await refreshIfStale(db)
 
-			// Check: one fetch, and the result reflects the data it stored.
 			expect(ingestRange).toHaveBeenCalledTimes(1)
+			const [, range] = ingestRange.mock.calls[0]
+			expect(range).toStrictEqual(refreshRange(minutesAgo(STALE_AGE_MINUTES), NOW))
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(5), isStale: false })
 		})
 
-		test('fills a long gap in pieces the API accepts, one after the other', async () => {
-			// Set up: nobody visited for 20 days, so the newest period is 20 days old.
-			const twentyDays = 20 * 24 * 60
-			stored.newest = minutesAgo(twentyDays)
+		test('asks the API only once, because the visitor is waiting', async () => {
 			makeFetchSucceed()
-			const refreshIfStale = await loadRefreshIfStale()
 
-			// Act: the pause between pieces uses the fake clock, so move the clock forward.
-			const visitor = refreshIfStale(db)
-			await vi.advanceTimersByTimeAsync(1000)
-			await visitor
+			await refreshIfStale(db)
 
-			// Check: two pieces (13 days, then the remaining 7) that start where the last ended.
-			expect(ingestRange).toHaveBeenCalledTimes(2)
-			const [first, second] = ingestRange.mock.calls.map(([, range]) => range)
-			expect(first.from).toStrictEqual(minutesAgo(twentyDays))
-			expect(first.to.getTime() - first.from.getTime()).toBe(13 * 24 * 60 * 60 * 1000)
-			expect(second.from).toStrictEqual(first.to)
+			const [, , options] = ingestRange.mock.calls[0]
+			expect(options).toMatchObject({ maxAttempts: 1 })
+		})
+
+		test('restarts the cooldown when the fetch ends', async () => {
+			makeFetchSucceed()
+
+			await refreshIfStale(db)
+
+			expect(restartCooldown).toHaveBeenCalledTimes(1)
 		})
 
 		test('fetches when nothing is stored yet', async () => {
-			// Set up: an empty table, and a fetch that finishes without storing anything.
 			stored.newest = null
 			ingestRange.mockResolvedValue(undefined)
-			const refreshIfStale = await loadRefreshIfStale()
 
-			// Act.
 			const result = await refreshIfStale(db)
 
-			// Check: it tried, and is honest that there is still no data.
+			// It tried, and is honest that there is still no data.
 			expect(ingestRange).toHaveBeenCalledTimes(1)
 			expect(result).toStrictEqual({ newestPeriod: null, isStale: true })
 		})
 	})
 
-	describe('when several visitors arrive at the same time', () => {
-		test('they share one fetch', async () => {
-			// Set up: a fetch that stays in progress until we say so.
-			const finishFetch = makeFetchWait()
-			const refreshIfStale = await loadRefreshIfStale()
+	describe('when the stored data is stale and another visitor holds the claim', () => {
+		test('does not fetch, and returns the stored data straight away', async () => {
+			claimRefresh.mockResolvedValue(false)
 
-			// Act: three visitors arrive while the fetch is still running.
-			const visitors = [refreshIfStale(db), refreshIfStale(db), refreshIfStale(db)]
-			// Wait until the first visitor has started the fetch, then let it finish.
-			await vi.waitFor(() => expect(ingestRange).toHaveBeenCalled())
-			finishFetch()
-			const results = await Promise.all(visitors)
+			const result = await refreshIfStale(db)
 
-			// Check: only one fetch happened, and every visitor got the same fresh result.
-			expect(ingestRange).toHaveBeenCalledTimes(1)
-			for (const result of results) {
-				expect(result).toStrictEqual({ newestPeriod: minutesAgo(5), isStale: false })
-			}
-		})
-	})
-
-	describe('when the fetch is slow', () => {
-		test('visitors get the stored data after 5 seconds, and the fetch carries on', async () => {
-			// Set up: a fetch that stays in progress until we say so, like a hung API.
-			const finishFetch = makeFetchWait()
-			const refreshIfStale = await loadRefreshIfStale()
-
-			// Act: a visitor arrives, and 5 seconds pass with the fetch still running.
-			const visitor = refreshIfStale(db)
-			await vi.waitFor(() => expect(ingestRange).toHaveBeenCalled())
-			vi.advanceTimersByTime(5 * 1000)
-			const result = await visitor
-
-			// Check: the visitor was not kept waiting. They got the old data, marked stale.
+			expect(ingestRange).not.toHaveBeenCalled()
+			expect(restartCooldown).not.toHaveBeenCalled()
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(STALE_AGE_MINUTES), isStale: true })
-
-			// Act: the slow fetch finally finishes.
-			finishFetch()
-			await vi.waitFor(() => expect(stored.newest).toStrictEqual(minutesAgo(5)))
-			const nextVisitor = await refreshIfStale(db)
-
-			// Check: it was not cancelled. Its data is stored, so the next visitor gets fresh data
-			// without a second fetch.
-			expect(nextVisitor).toStrictEqual({ newestPeriod: minutesAgo(5), isStale: false })
-			expect(ingestRange).toHaveBeenCalledTimes(1)
 		})
 	})
 
 	describe('when the fetch fails', () => {
-		test('falls back to the old data and logs the error', async () => {
-			// Set up: a fetch that fails.
+		test('falls back to the old data, logs the error and still restarts the cooldown', async () => {
 			makeFetchFail()
-			const refreshIfStale = await loadRefreshIfStale()
 
-			// Act.
 			const result = await refreshIfStale(db)
 
-			// Check: the visitor still gets the stored data, marked stale, and the error is logged.
+			// The cooldown matters most here: without it, every visitor would hit a failing API.
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(STALE_AGE_MINUTES), isStale: true })
 			expect(console.error).toHaveBeenCalledTimes(1)
-		})
-
-		test('does not try again within a minute of the last attempt', async () => {
-			makeFetchFail()
-			const refreshIfStale = await loadRefreshIfStale()
-
-			// Act: a failed attempt, then another visitor 59 seconds later.
-			await refreshIfStale(db)
-			vi.advanceTimersByTime(59 * 1000)
-			const result = await refreshIfStale(db)
-
-			// Check: the second visitor did not trigger a fetch, and still got the old data.
-			expect(ingestRange).toHaveBeenCalledTimes(1)
-			expect(result).toStrictEqual({ newestPeriod: minutesAgo(STALE_AGE_MINUTES), isStale: true })
-		})
-
-		test('counts the minute from when a slow attempt ended, not when it started', async () => {
-			// Set up: a fetch that fails, but only after the test lets it.
-			const finishFetch = makeFetchWait('fail')
-			const refreshIfStale = await loadRefreshIfStale()
-
-			// Act: the attempt starts, and is still running 70 seconds later (longer than the
-			// minute of cooldown). The first visitor gave up waiting after 5 seconds.
-			const firstVisitor = refreshIfStale(db)
-			await vi.waitFor(() => expect(ingestRange).toHaveBeenCalled())
-			vi.advanceTimersByTime(70 * 1000)
-			await firstVisitor
-			// The attempt now fails. One second later, another visitor arrives.
-			finishFetch()
-			await vi.advanceTimersByTimeAsync(1000)
-			await refreshIfStale(db)
-
-			// Check: the cooldown started when the attempt ended, so no second fetch was made.
-			expect(ingestRange).toHaveBeenCalledTimes(1)
-		})
-
-		test('tries again once the minute is over', async () => {
-			makeFetchFail()
-			const refreshIfStale = await loadRefreshIfStale()
-
-			// Act: a failed attempt, then another visitor 61 seconds later.
-			await refreshIfStale(db)
-			vi.advanceTimersByTime(61 * 1000)
-			await refreshIfStale(db)
-
-			// Check: the cooldown has ended, so a second fetch was started.
-			expect(ingestRange).toHaveBeenCalledTimes(2)
+			expect(restartCooldown).toHaveBeenCalledTimes(1)
 		})
 	})
 })

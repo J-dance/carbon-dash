@@ -19,7 +19,7 @@ SvelteKit 3 (Svelte 5, TypeScript), Postgres 17 with Drizzle ORM, plain SVG char
 
 - **Data:** the API publishes intensity, forecasts and fuel mix in 30-minute periods. The app stores them in Postgres (`regions`, `readings` and `national_intensity`), and pages read from the app's own `/api` endpoints, never from the external API directly.
 - **Backfill:** a one-off script (`pnpm db:backfill`) loads the last 90 days, so history-based views work straight away.
-- **Lazy refresh, no cron:** when a visit finds the newest stored period more than 60 minutes old, the Worker fetches what is missing, at most a day at a time (a longer gap, up to 90 days, fills over the next visits). A one-row table in Postgres lets only one visitor a minute refresh, whichever Worker instance they reach. Everyone else gets the stored data straight away. Nothing is fetched while nobody visits.
+- **Lazy refresh, no cron:** when a visit finds the newest stored period more than 60 minutes old, the Worker fetches what is missing, at most a day at a time (a longer gap, up to 90 days, fills over the next visits). A one-row table in Postgres lets only one visitor a minute refresh, whichever Worker instance they reach. Everyone else gets the stored data straight away. Nothing is fetched while nobody visits. After a successful refresh, data older than 90 days is deleted, so the database stays the same size.
 - **Tiers:** one SQL query averages each region's forecast over the period and splits the regions into thirds with `NTILE(3)`.
 
 The full design, the API quirks it handles and the reasons behind each decision are in [docs/notes.md](docs/notes.md).

@@ -3,7 +3,7 @@ import { nationalIntensity } from '../db/schema'
 import type { DateRange } from './chunks'
 import { ingestRange, type Database, type IngestOptions } from './ingest'
 import { claimRefresh, restartCooldown } from './refreshClaim'
-import { RETENTION_DAYS } from './retention'
+import { pruneOldData, RETENTION_DAYS } from './retention'
 
 // The API only serves a period once it has ended, so the newest period it can have started
 // 30 to 60 minutes ago. Anything older than 60 means a whole period is missing.
@@ -75,8 +75,9 @@ export function refreshRange(newestPeriod: Date | null, now: Date): DateRange {
  * Refresh the stored data if the newest stored period is more than 60 minutes old, filling
  * any gap since the last visit a day at a time (see `refreshRange`). Only one visitor a minute
  * refreshes, whichever Worker instance they reach (see refreshClaim.ts): they wait for it, and
- * everyone else gets the stored data straight away. A failed refresh is logged and the stored
- * data is used, so this only throws if the database itself fails.
+ * everyone else gets the stored data straight away. After a successful fetch, data older than
+ * RETENTION_DAYS is deleted (see retention.ts). A failed refresh is logged and the stored data
+ * is used, so this only throws if the database itself fails.
  */
 export async function refreshIfStale(db: Database): Promise<StoredState> {
 	const stored = await readStoredState(db)
@@ -85,6 +86,11 @@ export async function refreshIfStale(db: Database): Promise<StoredState> {
 
 	try {
 		await ingestRange(db, refreshRange(stored.newestPeriod, new Date()), REFRESH_INGEST_OPTIONS)
+		// Pruning here needs no scheduled job: data only grows when someone visits, so pruning on
+		// visits keeps the database at about RETENTION_DAYS. Only after a successful fetch, because
+		// without new data there is nothing to balance out. A failed prune is logged below like a
+		// failed fetch, and the data just fetched is still returned.
+		await pruneOldData(db)
 	} catch (error) {
 		// The caller falls back to stored data, so log here or a broken refresh goes unnoticed.
 		console.error('Lazy refresh failed', error)

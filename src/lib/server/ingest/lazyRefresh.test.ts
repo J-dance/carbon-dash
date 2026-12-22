@@ -12,28 +12,32 @@ import { isStale, refreshIfStale, refreshRange } from './lazyRefresh'
 //   fetching from the API (ingestRange) a fake function that counts its calls       the mocks below
 //   the claim (claimRefresh,            fake functions: a test says whether this    the mocks below
 //   restartCooldown)                    visitor wins the claim
+//   deleting old data (pruneOldData)    a fake function that counts its calls       the mocks below
 //   the database                        a tiny object that returns `stored.newest`  `beforeEach`
 //   the clock                           a frozen clock                              `beforeEach`
 //
-// The claim itself runs in SQL, so it is tested against the real database in
-// `refreshClaim.test.ts`.
+// The claim and the prune themselves run in SQL, so they are tested against the real database
+// in `refreshClaim.test.ts` and `retention.test.ts`.
 //
 // Every test then follows the same three steps: set up the pretend world, call
 // `refreshIfStale`, check the result and which stand-ins were called.
 
-// Stand-ins for the API fetch and the claim.
+// Stand-ins for the API fetch, the claim and the prune.
 // `vi.fn()` makes a fake function that records its calls. `vi.mock` swaps it in for the real
 // function, which `lazyRefresh.ts` imports. `vi.hoisted` only exists so the fakes are created
 // early enough for `vi.mock` to use them: Vitest moves `vi.mock` above the imports, so a plain
 // `const` written here would not exist yet.
-const { ingestRange, claimRefresh, restartCooldown } = vi.hoisted(() => ({
+const { ingestRange, claimRefresh, restartCooldown, pruneOldData } = vi.hoisted(() => ({
 	ingestRange: vi.fn(),
 	claimRefresh: vi.fn(),
-	restartCooldown: vi.fn()
+	restartCooldown: vi.fn(),
+	pruneOldData: vi.fn()
 }))
 // Only `ingestRange` is faked. The rest of the module (such as MAX_INGEST_RANGE_DAYS) stays real.
 vi.mock('./ingest', async (importOriginal) => ({ ...(await importOriginal<object>()), ingestRange }))
 vi.mock('./refreshClaim', () => ({ claimRefresh, restartCooldown }))
+// Only `pruneOldData` is faked. RETENTION_DAYS stays real, because `refreshRange` uses it.
+vi.mock('./retention', async (importOriginal) => ({ ...(await importOriginal<object>()), pruneOldData }))
 
 // The pretend "now" for every test, and a way to describe a period relative to it.
 const NOW = new Date('2026-01-01T12:00:00Z')
@@ -141,6 +145,7 @@ describe('refreshIfStale', () => {
 		ingestRange.mockReset()
 		claimRefresh.mockReset().mockResolvedValue(true)
 		restartCooldown.mockReset().mockResolvedValue(undefined)
+		pruneOldData.mockReset().mockResolvedValue(undefined)
 
 		// Database: by default the newest stored period is STALE_AGE_MINUTES old, which is stale.
 		// A test that wants fresh or empty data changes `stored.newest`. The object below is just
@@ -184,6 +189,7 @@ describe('refreshIfStale', () => {
 
 			expect(claimRefresh).not.toHaveBeenCalled()
 			expect(ingestRange).not.toHaveBeenCalled()
+			expect(pruneOldData).not.toHaveBeenCalled()
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(10), isStale: false })
 		})
 	})
@@ -217,6 +223,18 @@ describe('refreshIfStale', () => {
 			expect(restartCooldown).toHaveBeenCalledTimes(1)
 		})
 
+		test('deletes old data after the fetch', async () => {
+			makeFetchSucceed()
+
+			await refreshIfStale(db)
+
+			expect(pruneOldData).toHaveBeenCalledTimes(1)
+			// `invocationCallOrder` numbers every fake call in the order it happened.
+			expect(pruneOldData.mock.invocationCallOrder[0]).toBeGreaterThan(
+				ingestRange.mock.invocationCallOrder[0]
+			)
+		})
+
 		test('fetches when nothing is stored yet', async () => {
 			stored.newest = null
 			ingestRange.mockResolvedValue(undefined)
@@ -237,6 +255,7 @@ describe('refreshIfStale', () => {
 
 			expect(ingestRange).not.toHaveBeenCalled()
 			expect(restartCooldown).not.toHaveBeenCalled()
+			expect(pruneOldData).not.toHaveBeenCalled()
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(STALE_AGE_MINUTES), isStale: true })
 		})
 	})
@@ -251,6 +270,27 @@ describe('refreshIfStale', () => {
 			expect(result).toStrictEqual({ newestPeriod: minutesAgo(STALE_AGE_MINUTES), isStale: true })
 			expect(console.error).toHaveBeenCalledTimes(1)
 			expect(restartCooldown).toHaveBeenCalledTimes(1)
+		})
+
+		test('does not delete old data, because nothing new was stored', async () => {
+			makeFetchFail()
+
+			await refreshIfStale(db)
+
+			expect(pruneOldData).not.toHaveBeenCalled()
+		})
+	})
+
+	describe('when deleting old data fails', () => {
+		test('logs the error, restarts the cooldown and still returns the data just fetched', async () => {
+			makeFetchSucceed()
+			pruneOldData.mockRejectedValue(new Error('delete failed'))
+
+			const result = await refreshIfStale(db)
+
+			expect(console.error).toHaveBeenCalledTimes(1)
+			expect(restartCooldown).toHaveBeenCalledTimes(1)
+			expect(result).toStrictEqual({ newestPeriod: minutesAgo(5), isStale: false })
 		})
 	})
 })

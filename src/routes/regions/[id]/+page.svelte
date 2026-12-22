@@ -54,7 +54,7 @@
 
 	<!-- Stale data is still data, so this is a note, not a replacement for the page. -->
 	{#if data.isStale}
-		<p class="stale" role="status">These figures could not be updated just now. Reload in a few minutes to try again.</p>
+		<p class="stale" role="status">Newer data has not been fetched yet. Reload in a minute to get more.</p>
 	{/if}
 
 	<div class="filters">

@@ -61,7 +61,8 @@
 	<!-- Stale data is still data, so this is a note above the table, not a replacement for it. -->
 	{#if data.isStale}
 		<p role="status">
-			Showing data from {newestPeriodLabel}. We could not fetch anything newer just now.
+			Showing data from {newestPeriodLabel}. Newer data has not been fetched yet: reload in a minute
+			to get more.
 		</p>
 	{/if}
 

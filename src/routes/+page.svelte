@@ -68,10 +68,11 @@
 
 {#if data.latest !== null && period !== null}
 	{#if data.isStale}
-		<!-- The date is shown here because stale data can be days old. -->
+		<!-- The date is shown here because stale data can be days old. The wording does not blame a
+		     failure: the refresh may have worked and only filled one day of a longer gap. -->
 		<p class="stale">
-			These figures are from {dateTimeFormat.format(period.start)} UTC and could not be
-			updated just now. Reload in a few minutes to try again.
+			These figures are from {dateTimeFormat.format(period.start)} UTC. Newer data has not been
+			fetched yet: reload in a minute to get more.
 		</p>
 	{/if}
 

@@ -1,5 +1,4 @@
 import type { RequestHandler } from './$types'
-import { db } from '#lib/server/db/index.ts'
 import { refreshIfStale } from '#lib/server/ingest/lazyRefresh.ts'
 import { averageActual, gbFuelMix, nationalNow } from '#lib/server/national/queries.ts'
 import type { NationalResponse } from '#lib/server/national/response.ts'
@@ -12,7 +11,7 @@ import { windowStart } from '#lib/server/regions/query.ts'
  * `isStale` says whether the data is still old after the refresh, so the page can show
  * "data from ...". It takes no query params yet.
  */
-export const GET: RequestHandler = async () => {
+export const GET: RequestHandler = async ({ locals: { db } }) => {
 	// Fetches new data first if the stored data is old. A failed or slow refresh does not throw:
 	// it returns the state of what is stored.
 	const { newestPeriod, isStale } = await refreshIfStale(db)

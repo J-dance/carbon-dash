@@ -1,6 +1,5 @@
 import { error } from '@sveltejs/kit'
 import type { RequestHandler } from './$types'
-import { db } from '#lib/server/db/index.ts'
 import { regionTiers } from '#lib/server/db/tiers.ts'
 import { refreshIfStale } from '#lib/server/ingest/lazyRefresh.ts'
 import { parseRegionsQuery, windowStart } from '#lib/server/regions/query.ts'
@@ -14,7 +13,7 @@ import { regionGap } from '#lib/regions/stats.ts'
  * and dirtiest. Both params are optional (default: last 24 hours, all tiers). `newestPeriod` and
  * `isStale` say how old the data is, so the page can show "data from ...".
  */
-export const GET: RequestHandler = async ({ url }) => {
+export const GET: RequestHandler = async ({ url, locals: { db } }) => {
 	const parsed = parseRegionsQuery(url.searchParams)
 	if ('error' in parsed) error(400, parsed.error)
 	const { range, tier } = parsed.query

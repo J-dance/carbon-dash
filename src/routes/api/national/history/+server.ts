@@ -1,7 +1,6 @@
 import { error } from '@sveltejs/kit'
 import type { RequestHandler } from './$types'
 import { forecastAccuracy } from '#lib/metrics/accuracy.ts'
-import { db } from '#lib/server/db/index.ts'
 import { refreshIfStale } from '#lib/server/ingest/lazyRefresh.ts'
 import { nationalHistory } from '#lib/server/national/queries.ts'
 import type { NationalHistoryResponse } from '#lib/server/national/response.ts'
@@ -14,7 +13,7 @@ import { parseRange, windowStart } from '#lib/server/regions/query.ts'
  * accurate the forecasts were. `range` is optional (default: last 24 hours). `newestPeriod` and
  * `isStale` say how old the data is, so the page can show "data from ...".
  */
-export const GET: RequestHandler = async ({ url }) => {
+export const GET: RequestHandler = async ({ url, locals: { db } }) => {
 	const parsed = parseRange(url.searchParams)
 	if ('error' in parsed) error(400, parsed.error)
 	const { range } = parsed

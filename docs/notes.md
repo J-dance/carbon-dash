@@ -22,7 +22,7 @@ For 90 days it stores 77,760 `readings` rows (18 regions x 4,320 periods) and 4,
 - **Local:** the first time you set up, after `pnpm db:migrate` (see Local setup in the README). It is not needed again unless you reset the database with `docker compose down -v`.
 - **Production:** once, from your own machine, against the hosted database. Run `pnpm db:migrate` first, then the backfill, with `DATABASE_URL` set to the hosted connection string for that one command (do not put it in a committed file). It runs from your machine rather than the host because it takes longer than many hosts allow a request to run. The exact commands are under Hosting, Deploy.
 
-After that, **lazy refresh keeps the data current** (see Data design, Ingest and refresh): a visit that finds the newest period more than 60 minutes old re-fetches from the newest stored period, or the last 48 hours if that is more recent. It fills gaps of up to 90 days by itself, in pieces, in the background if it takes longer than 5 seconds (about 30 seconds for a full 90 days). Run the backfill again only for a gap longer than 90 days, or after resetting the database.
+After that, **lazy refresh keeps the data current** (see Data design, Ingest and refresh): a visit that finds the newest period more than 60 minutes old re-fetches the last 6 hours, or from the newest stored period if that is older. Each refresh fetches at most one day, so a gap of up to 90 days fills a day per refresh over the next visits (at most one refresh a minute). Run the backfill again only for a gap longer than 90 days, or after resetting the database.
 
 ### How to run it
 
@@ -41,37 +41,35 @@ pnpm db:backfill
 
 ## Hosting
 
-**Decision (2026-11-19):** one long-lived Node server (SvelteKit `adapter-node`) on free hosting. Not serverless, and no scheduled ingest.
+**Decision (2026-12-22):** a Cloudflare Worker (SvelteKit `adapter-cloudflare`) on the free Workers plan, with the Neon database behind Cloudflare Hyperdrive. Still no scheduled ingest. It replaces one long-lived Node server on Render (see Earlier: Render below).
 
 **Why**
 
-- It has to be free to run, and it may sit unvisited for weeks or months. Scheduled calls would hit the API for nobody, so data is refreshed only when someone visits.
-- Lazy refresh keeps its guard and cooldown in memory, which is only reliable in one long-lived process. Serverless runs many separate copies of the code, and each copy would have its own guard.
-- Long quiet periods are expected, so the refresh catches up after a gap (up to 90 days) in the background. A short-lived serverless request could not do that.
-- The job posting does not mention serverless or Cloudflare, and the extra infrastructure would take time from what the project is meant to show (Svelte, accessibility, charts, tests).
+- **The cold start.** Render's free service slept after 15 minutes without traffic and took about a minute to wake, and a daytime pinger only hid that from 06:00 to 23:00. A Worker starts in milliseconds (32 ms startup, measured at deploy), needs no pinger, and has no idle hours to budget.
+- **Still free, still no cron.** It may sit unvisited for weeks or months, so data is still only refreshed when someone visits.
+- **An existing Cloudflare account.** Vercel's free Hobby plan was the other option: a Node runtime with roughly one-second cold starts, and limits on run time rather than CPU time. Cloudflare was chosen because the account already existed.
 
-**Chosen (deployed 2026-11-26).** The prices and limits below come from third-party sources and have not been checked on the providers' own pages, so confirm them before relying on them.
+**What the move changed, and why**
 
-- **Server:** a Render free web service. It sleeps after 15 minutes without traffic, and Render warns that this can delay the next request by 50 seconds or more. An always-on option at about $5-7 a month (Railway Hobby, Render Starter or a small VPS) avoids that.
-- **Database:** Neon free. Its compute sleeps when idle and wakes in a fraction of a second, and the data is kept. Avoid Supabase free: it is reported to pause a project after a week of inactivity, and a paused project has to be restarted by hand.
+- **A database connection per request.** On Workers a connection cannot be used by a later request, so `src/hooks.server.ts` opens one for every request (including the in-process `fetch('/api/...')` calls from `load`), puts it on `locals.db`, and closes it with `waitUntil` after the response. That is cheap because Hyperdrive keeps the real connections to Neon open. Each client has `max: 1`: the home page's `load` calls two endpoints, each opens its own, and Workers allow six open connections per request.
+- **Hyperdrive with query caching off.** Hyperdrive caches read queries for about a minute and does not clear them when the app writes. Lazy refresh reads its own writes (the newest period, straight after upserting), so with caching on it would see the old data and could refresh again for nothing. Little is lost: there are few repeat reads, and pages already set a 60-second browser cache.
+- **A claim in Postgres instead of the in-memory guard.** Each Worker instance has its own memory, and a refresh promise cannot be shared between requests that each have their own connection. See Ingest and refresh.
+- **Small refreshes.** The visitor who wins the claim waits for the whole refresh, so it is at most a day of data, with a short API timeout and no retries. See Ingest and refresh.
+- **`postgres` is only imported by `src/hooks.server.ts`.** After the build, SvelteKit loads every endpoint in Node to analyse the routes, and the Workers build of `postgres` imports `cloudflare:sockets`, which Node does not have. The hooks file is not loaded by that analysis.
+- **Dev and tests run in Node.** `pnpm dev` runs the server code in Node with the bindings emulated, but resolves packages to their Workers builds, so `vite.config.ts` points `postgres` at its Node build in dev. Vitest leaves the adapter out for the same reason.
+- **`workerd`'s install script is declined** (`pnpm-workspace.yaml`). It only downloads a fallback binary or swaps in a faster launcher, and pnpm treats an unapproved script as an error, which broke `pnpm install --frozen-lockfile`.
 
-**Keep-alive from 06:00 to 23:00 (2026-11-26).** The cold start of about a minute was too slow for a demo, so an external monitor (cron-job.org) pings `GET /health` every 10 minutes during the day. Outside those hours the server sleeps and the cold start is said next to the demo link.
+**The CPU limit (measured 2026-12-22).** The free plan allows 10 ms of CPU per request; time spent waiting for the database or the API does not count. Measured in the Worker's Observability logs: a request that refreshed took 73 ms, `/` took 99 ms on a new instance and about 20 to 80 ms on a warm one. So even without a refresh, server-rendering a page (its `load` calls two endpoints, then the charts and tables are rendered to HTML) is over the limit. No request has failed so far, but Cloudflare can stop one that goes over with error 1102. **Decision:** stay on the free plan and accept that risk, and move to Workers Paid ($5 a month, 30 seconds of CPU by default) if errors appear. That is a plan change in the dashboard, with no code changes. To check, look in the Worker's Observability tab for failed requests or "exceeded resource limits".
 
-- **Why `/health`, not `/`:** a keep-alive pinger was first rejected because pinging `/` would trigger lazy refresh every hour, bringing back the scheduled API calls this design avoids and keeping Neon's compute awake. `/health` (`src/routes/health/+server.ts`) imports nothing from `#lib/server`: it returns `ok` without touching the database or the refresh, so pings never call the Carbon Intensity API and Neon still sleeps. Data is still only refreshed when someone visits.
-- **Why every 10 minutes:** Render sleeps after 15 minutes without requests. Every 15 minutes would leave no margin for a late ping, and every 30 minutes would let the server sleep half the time.
-- **Why only 06:00 to 23:00:** Render's free plan is reported to give 750 instance hours a month, and running around the clock uses about 744, which leaves nothing for any other free service. 17 hours a day is about 530 a month. Nobody is likely to visit overnight.
-- **Alternative:** Render's paid plan (about $7 a month) never sleeps and needs no pinger. Worth it for a period when the demo matters all day.
+The limits above were read on Cloudflare's own docs in December 2026. The Render figures below came from third-party sources and were not checked on Render's pages.
 
-**If I deployed on serverless.** `readStoredState`, `isStale` and `ingestRange` stay as they are. These change:
+**Earlier: Render (2026-11-19 to 2026-12-22).** One long-lived Node server (`adapter-node`) on Render's free web service, with Neon free. It was chosen because lazy refresh kept its single-flight guard and cooldown in memory, which only works in one process, and because serverless infrastructure would take time from what the project is meant to show. The free service slept after 15 minutes, so cron-job.org pinged a `/health` route every 10 minutes from 06:00 to 23:00 UK time. That route touched neither the database nor the refresh, so pings never called the API or woke Neon, and the hours kept within Render's reported 750 free instance hours a month. The minute-long cold start outside those hours is what prompted the move. Both the Render service and the pinger were stopped on 2026-12-22, and the route was deleted.
 
-- The in-memory guard and cooldown become a claim in Postgres: a one-row table updated with a conditional `UPDATE ... WHERE last_attempt_at < now() - interval '1 minute'`, where whoever changes the row does the refresh.
-- Visitors who lose the claim cannot wait for the winner, because separate instances cannot share a promise. They get the stored data and an "updating" status.
-- The refresh has to stay short, because the platform limits time and outbound requests per call. No long catch-ups: cap a gap at 13 days and leave older gaps to the backfill.
-- The database connection has to be pooled or HTTP-based (for example Hyperdrive or Neon's serverless driver), not a plain `postgres` connection per call.
+**Database: Neon free.** Its compute sleeps when idle and wakes in a fraction of a second, and the data is kept. Avoid Supabase free: it is reported to pause a project after a week of inactivity, and a paused project has to be restarted by hand.
 
 ### Deploy
 
-**Database (Neon).** One Neon project. The app uses the **direct** connection string (connection pooling off in Neon's Connect dialog), with `?sslmode=require`. Neon's pooler is for serverless code that opens many short connections; one long-lived server keeps a small pool of its own through `postgres`.
+**Database (Neon).** One Neon project. The app uses the **direct** connection string (connection pooling off in Neon's Connect dialog), with `?sslmode=require`. Hyperdrive does the pooling, so Neon's pooler would only add a second pool.
 
 Set the database up once, from your own machine, in a terminal tab you close afterwards:
 
@@ -81,29 +79,24 @@ pnpm db:migrate
 pnpm db:backfill
 ```
 
-- `read -s` keeps the string (which holds the password) off the screen and out of the shell history. The exported variable takes priority over the local `.env`, which keeps pointing at Docker. Closing the tab makes later commands use the local database again.
-- Check in Neon's Tables view that `readings` and `national_intensity` have rows, to be sure the data did not go to Docker.
-- Run `pnpm db:migrate` the same way after adding a migration.
-- Neon's own setup prompt (`neon init` and `neon deploy`) was not used: it writes the hosted connection string into `.env`, adds config files the app does not need, and points towards Neon's serverless driver, which suits serverless hosts rather than one Node server.
+- `read -s` keeps the string (which holds the password) off the screen and out of the shell history. Closing the tab makes later commands use the local database again.
+- **Check which database it reached.** drizzle-kit and the backfill read `.env` themselves, and an exported variable takes priority over it. In a shell where the Neon string was not exported (including Claude Code's `!` commands, which cannot take hidden input), they quietly use Docker, and the output looks the same. Check in Neon's Tables view that the tables (and, after a backfill, the rows) are there.
+- Run `pnpm db:migrate` the same way after adding a migration, before deploying code that needs it (for example `0002_add_refresh_state`).
+- The Worker connects with the same Neon role as the migrations. A separate role with only `SELECT`, `INSERT` and `UPDATE` was considered and judged not worth it for one small app. It can be added later by changing the string in the Hyperdrive configuration, with no code changes.
+- Neon's own setup prompt (`neon init` and `neon deploy`) was not used: it writes the hosted connection string into `.env` and adds config files the app does not need.
 
-**Server (Render free web service).** `adapter-node` turns the build into a standalone Node server in `build/`, which Render starts with `node build`.
+**Hyperdrive.** In the Cloudflare dashboard, create a Hyperdrive configuration for a **public database** with the direct connection string, and turn query caching off (see above). Workers VPC and Cloudflare Access are for databases on a private network, which Neon is not. The configuration's ID goes in `cloudflare.config.ts`. It is not a secret: the password stays in Cloudflare. The binding's `dev.connectionString` points `pnpm dev` and `pnpm preview` at the Docker database instead.
 
-- Build command: `corepack pnpm install --frozen-lockfile && corepack pnpm build`. Not `corepack enable && pnpm ...`: `corepack enable` writes a `pnpm` link into `/usr/bin`, which is read-only on Render (`EROFS`). `corepack pnpm` runs the pnpm version named in `packageManager` without that link.
-- Start command: `node build`
-- Environment variables:
-  - `DATABASE_URL`: the Neon connection string
-  - `ORIGIN`: `https://carbon-dash-jpo6.onrender.com`, the public URL, which adapter-node needs because it cannot tell it from behind Render's proxy
-  - `NODE_VERSION`: `26`, to match local development
-  - `COREPACK_ENABLE_DOWNLOAD_PROMPT`: `0`, so Corepack never stops to ask before downloading pnpm
-- `PORT` is set by Render and read by adapter-node.
-- Every push to `main` redeploys. To try the production build locally first: `pnpm build`, then `PORT=4180 ORIGIN=http://localhost:4180 node --env-file=.env build` (against the local database).
+**Worker.** `cloudflare.config.ts` describes the Worker: its name, compatibility date, the `nodejs_compat` flag (`postgres` needs Node's built-in modules), observability (logs and CPU time in the dashboard) and the `HYPERDRIVE` binding. Cloudflare's `cf` CLI reads it and replaces Wrangler and `wrangler.jsonc`.
 
-**Keep-alive (cron-job.org).** One cron job, set up in cron-job.org's dashboard (not in the repository):
+```bash
+pnpm exec cf auth login   # opens the browser; the login lasts about an hour
+pnpm exec cf deploy       # builds the app and deploys it to carbon-dash.<subdomain>.workers.dev
+```
 
-- URL: `https://carbon-dash-jpo6.onrender.com/health`
-- Schedule: custom, `*/10 6-22 * * *` (every 10 minutes, last ping at 22:50)
-- Timezone: Europe/London, so the hours follow the clock change
-- The 06:00 ping wakes a sleeping server and may take longer than cron-job.org's timeout. It can show as failed and still do its job, so failure alerts for it can be ignored.
+- `pnpm exec cf deploy --dry-run` builds and checks the Worker, and lists its bindings, without uploading it.
+- **Deploys are manual.** Pushing to `main` deploys nothing. Cloudflare's Git integration (Workers Builds) could deploy on every push, but it is not set up.
+- To try the production build locally first: `pnpm build`, then `pnpm preview`, which runs the built Worker in Cloudflare's local runtime against Docker.
 
 ## Data
 
@@ -177,16 +170,16 @@ Estimates, not measured: 48 periods a day x 18 regions. 90 days is about 78k row
 - **Backfill:** 90 days, in 13-day chunks, one chunk at a time with a short pause (500 ms). Use the all-regions endpoint (`/regional/intensity/{from}/{to}`, about 4.7 MB per 13 days) rather than per-region calls, plus the national `/intensity` endpoint into `national_intensity`, using the same chunks. About 7 regional and 7 national calls. See Backfill.
 - **Lazy refresh (no cron):** `refreshIfStale` in `src/lib/server/ingest/lazyRefresh.ts`. When the newest stored `national_intensity` period started more than 60 minutes ago, it fetches and upserts. Nothing is fetched while nobody visits, which matters for a project that may sit unvisited for months.
   - **Why 60 minutes, not 30:** the API only serves a period once it has ended (checked against the live API on 2026-11-20: at 15:15 UTC a range ending 15:20 stopped at the 14:30-15:00 period). So the newest period available has always started 30 to 60 minutes ago. A 30-minute limit was always exceeded, so every visit looked stale and tried a refresh, and the page would show "data from ..." even with the freshest data there is. Over 60 minutes means a whole period is missing. Not measured: how long after a period ends the API publishes it. If there is a delay, `isStale` is true for a few minutes after each period ends, which costs at most one refresh a minute (the cooldown).
-  - **What it fetches:** the last 48 hours (`actual` is filled in after a period ends), or from the newest stored period if that is older. Without that, a visit after a quiet spell would leave a hole behind data that then looks fresh. It reaches back at most 90 days, the same as the backfill, in pieces of 13 days (the API's range limit) with a 0.5 second pause between them. A gap longer than 90 days, or an empty database, needs `pnpm db:backfill`.
-  - **Single-flight:** visitors who arrive during a refresh share it, so a burst of visitors causes one upstream call. The guard is a variable in the server process, so it relies on the app running as one long-lived server (see Hosting). Upserts keep a duplicate fetch harmless (rows are keyed on region and period), but it would still waste a call.
-  - **Cooldown:** at most one attempt a minute, counted from when the last attempt ended. A failing API is then not hit by every visitor, a slow attempt is not retried the moment it fails, and nothing is refetched over and over when the API has not published the newest period yet.
-  - **Waiting:** a visitor waits at most 5 seconds. After that they get the stored data and the refresh carries on in the background, so the next visitor gets the new data. The API client's own timeout is 60 seconds per range request, so without this limit one hung request would hold up everyone.
+  - **What it fetches (`refreshRange`):** the last 6 hours (`actual` is filled in after a period ends), or from the newest stored period if that is older. Without that, a visit after a quiet spell would leave a hole behind data that then looks fresh. One refresh fetches at most one day, so a longer gap is filled a day per refresh, oldest first, over the next visits. It reaches back at most 90 days, the same as the backfill. A gap longer than 90 days, or an empty database, needs `pnpm db:backfill`. **Why 6 hours and one day (2026-12-22):** the free Workers plan allows 10 ms of CPU per request, and parsing the regional JSON is most of a refresh's work. Before the move to Workers it was 48 hours, and gaps were filled in 13-day pieces in one go.
+  - **One visitor refreshes (`claimRefresh` in `refreshClaim.ts`, 2026-12-22):** a one-row `refresh_state` table holds when a refresh was last claimed. A single statement, `INSERT ... ON CONFLICT (id) DO UPDATE SET claimed_at = now() WHERE claimed_at < now() - 60 seconds RETURNING id`, decides who refreshes. The first time, the INSERT creates the row (so the migration needs no seed row). After that, the update only happens if the last claim is over a minute old. When several visitors run it at once, Postgres locks the row for the first; the others wait, re-check the condition against the claim just made, and update nothing, so `RETURNING` gives a row to exactly one. `now()` is the database's clock, so every Worker instance measures the minute the same way. Tested against the real database, including five claims at once (`refreshClaim.test.ts`). **Why not in memory, as before:** each Worker instance has its own memory, and a refresh promise cannot be shared between requests that each have their own database connection: in testing, a second request that shared one failed when the first request's connection closed.
+  - **Cooldown:** at most one attempt a minute, counted from when the last attempt ended (`restartCooldown` sets `claimed_at` to `now()` again when a refresh finishes, even after a failure). A failing API is then not hit by every visitor, a slow attempt is not retried the moment it fails, and nothing is refetched over and over when the API has not published the newest period yet.
+  - **Waiting:** visitors who lose the claim get the stored data straight away. The winner waits for the whole refresh, which is small (see above), with a 5-second API timeout and a single attempt (`IngestOptions`), so a hung API costs that visitor at most about 10 seconds. A visitor after the cooldown is the retry. Nothing runs after the response, so the request's connection can close as normal. The backfill keeps the API client's defaults: 60 seconds and four attempts.
   - **Failure:** a failed refresh is logged, and the stored data is used.
   - **What it returns:** a `StoredState` (`newestPeriod`, `isStale`). It describes the data after the attempt, not whether the attempt worked, because the page shows the same thing either way: a "data from ..." note when `isStale` is true.
-- **Being polite to the API:** it is free and keyless, and I found no published rate limit (not tested on purpose). Fetch sequentially, never `Promise.all` across many chunks. Cache any live call (such as the stretch 48h forecast) for a few minutes and serve with `Cache-Control`, so most reads hit Postgres. Retry with backoff on 429 and 5xx, with a limited number of attempts.
+- **Being polite to the API:** it is free and keyless, and I found no published rate limit (not tested on purpose). Fetch sequentially, never `Promise.all` across many chunks. Cache any live call (such as the stretch 48h forecast) for a few minutes and serve with `Cache-Control`, so most reads hit Postgres. Retry with backoff on 429 and 5xx, with a limited number of attempts (the backfill only: lazy refresh tries once, because a visitor is waiting).
 - **Page caching (browser only):** the three pages' `load` functions set `Cache-Control: private, max-age=60` with `setHeaders` (`PAGE_MAX_AGE_SECONDS` in `src/lib/constants.ts`), so back/forward and repeat filter clicks reuse the page and its `__data.json` without running the queries again. Decisions (2026-11-26):
   - **Set in `load`, not the endpoints:** `load` calls the endpoints in-process, so their response headers never reach the browser.
-  - **`private`:** nothing shared (CDN, proxy) sits in front of the single server, and this keeps it safe if that changes.
+  - **`private`:** the cached page must not be shared between visitors by a CDN or proxy. Cloudflare's network now sits in front of the Worker, but it only caches what a response marks as public, and `private` keeps it that way.
   - **60 seconds:** a new period can arrive at any time, so a longer cache could keep the previous one on screen.
   - **Only when `isStale` is false, and after the error checks:** after a failed refresh the next visit should try again, and an error page should never be cached.
   - **Known side effect:** on `/regions` the header is decided by the list alone, because headers go out before the streamed preview panel arrives. If the panel fails, back/forward can show that failure again for up to 60 seconds. A reload asks the server again.

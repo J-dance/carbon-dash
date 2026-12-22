@@ -1,4 +1,4 @@
-import adapter from '@sveltejs/adapter-node';
+import adapter from '@sveltejs/adapter-cloudflare';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
@@ -11,10 +11,11 @@ export default defineConfig({
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
 
-			// adapter-node builds a standalone Node server into build/ (start it with `node build`).
-			// The app must run as one long-lived process, because lazy refresh keeps its
-			// single-flight guard in memory (see Hosting in the README).
-			adapter: adapter()
+			// Builds the app as a Cloudflare Worker that also serves the static assets. Dev runs in
+			// an emulated Worker runtime too. Worker settings and bindings live in cloudflare.config.ts.
+			// Left out under Vitest: the adapter makes imports resolve to their Workers builds, and the
+			// database tests run in Node, where the Workers build of `postgres` cannot load.
+			adapter: process.env.VITEST ? undefined : adapter()
 		})
 	],
 	build: {
